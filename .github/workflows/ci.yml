@@ -52,7 +52,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        # One Command Line Tools check, on the newest macOS (closest to the owner's toolchain). macOS runners are
+        # scarce; a third macOS job mostly added "runner not acquired" failures, not coverage.
+        os: [macos-26]
     steps:
       - uses: actions/checkout@v4
       - name: Select the Command Line Tools instead of Xcode
