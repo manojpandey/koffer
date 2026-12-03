@@ -275,6 +275,7 @@ final class QuickBackupIntegrationTests: XCTestCase {
         try makeSourceFiles()
         let engine = try await makeRealEngine(job: job())
         await runSync(engine)
+        clock.now = clock.now.addingTimeInterval(60)
         // Moved to another folder under the same name (what rclone's modtime,leaf matching pairs up).
         try fm.createDirectory(at: src.appendingPathComponent("C"), withIntermediateDirectories: true, attributes: nil)
         try fm.moveItem(at: src.appendingPathComponent("B/note.txt"), to: src.appendingPathComponent("C/note.txt"))
