@@ -376,3 +376,92 @@ extension SyncEngine {
   (`Format.duration`, ticking), and, when `engine.isFirstCheck`, one quiet line: "The first check compares file
   contents and can take a while for a large folder." While the cloud copy is checked: "Checking OneDrive…".
   The primary button reads "Stop" (`engine.cancel()`) for previews too.
+
+---
+
+# v0.5: instant changes
+
+Product rule: once a folder has had a clean backup, "What will change?" answers in seconds and "Back up now" with
+only new or changed files uploads just those. Anything that could lose or misplace data in the cloud (moves,
+removals, changes made in the cloud) still goes through the full check, and the full check runs at least weekly.
+
+## Engine additions (Module A)
+
+```swift
+// LocalIndex.swift
+public struct QuickChanges: Equatable {
+    public let jobID: String
+    public let since: Date           // start of the backup the record describes
+    public let checkedAt: Date
+    public let items: [ChangeItem]   // .new, .replaced (changed), .moved (newPath), .removed; in that order, by path
+    public let lastFullSync: Date    // last full backup (rclone sync) that ended cleanly
+    public let uploadBytes: Int64    // new + changed
+    // items(_:), count(_:), isEmpty, hasMovesOrRemovals
+}
+public enum RunKind: String { case quick, full, nothingNew }
+
+// Models.swift: PreviewResult gains (defaults, so existing initialisers compile)
+public var isQuick: Bool = false
+public var since: Date? = nil
+public var lastFullSync: Date? = nil
+
+// EngineEnvironment gains (defaults)
+public var fullCheckInterval: TimeInterval   // 7 days (EngineEnvironment.defaultFullCheckInterval)
+public var scratchDirectory: URL             // "tmp" next to config.json: the quick backup's list of files
+
+RcloneCommand.copyFiles(job:filesFrom:date:timeZone:) -> [String]
+SafetyRules.assertSafe(arguments:removedRoot:filesFromDirectory: String? = nil)
+
+extension SyncEngine {
+    @Published public private(set) var lastRunKind: [String: RunKind]
+    public func quickChanges(jobID: String) async -> Result<QuickChanges, EngineError>
+    public func previewThoroughly(jobID: String)      // "Check everything": the v0.4 preview
+    public static let quickLookMessage: String        // .preparing step while the disk is compared
+    public static let nothingNewMessage: String       // history message of a backup that had nothing to do
+}
+```
+
+- **The record of the disk** ("local index"): after every real backup that ends like the manifest's condition
+  (exit 0, no errors, status `.done`), `<manifestDirectory>/<jobID>.local.json` (atomic):
+  `{source, destination, date (the run's start, real clock), lastFullSync, files: [{path, size, mtime}]}`, dates and
+  mtimes as seconds since 1970 with fractions. Built by walking `job.source` off the main thread
+  (`FileManager.enumerator`, metadata only): hidden files and package contents included, links skipped, the sync's
+  excludes (`.DS_Store`, `._*`, `.Spotlight-V100/**`, `.Trashes/**`) left out, exactly as `rclone sync` sees it.
+  A file modified after the run started goes in as an "unsure" entry (size and mtime -1), so it shows as changed
+  next time (or as removed if it is gone). A record for another source or destination is ignored; `removeJob`
+  deletes it. A full backup that does not end cleanly deletes it (the next backup is full); so does a walk with
+  unreadable items.
+- **Quick check** (`quickChanges`): walk the folder the same way and compare with the record: new (not in the record),
+  changed (other size or mtime), removed (not on the disk), moved (a removed and a new entry with the same size and
+  mtime; one-to-one; same file name preferred). No rclone, no network, never reads file contents.
+- **"What will change?"** (`previewChanges`) is quick when there is a record and the last full backup is within
+  `fullCheckInterval`: it publishes `preview` with `isQuick`, `since`, `lastFullSync` (and `cloudDeleted` from a
+  pending report), sets `previewApproved`, and is back to `.idle` in seconds. No record, a full check due, or an
+  unreadable folder: the full preview (`previewThoroughly`), as in v0.4.
+- **"Back up now"** (manual only; automatic runs and "Put them back" are always full) is quick when all of these
+  hold: a record; the last full backup within `fullCheckInterval`; no cloud-deletion report waiting; the comparison
+  read the whole folder; it found only new and changed files (no moves, no removals) and none with a line break in
+  its name. Then: `SafetyRules.checkItems` on those files and the free-space check (`about`) as for a full backup
+  (a refusal stops the run: a full backup would refuse the same files), then one
+  `rclone copy <source> <destination> --files-from-raw <list> --no-traverse --backup-dir <removedRoot>/<stamp>
+  --transfers 4 --checkers 16 --use-json-log --stats 2s --log-level INFO`, the list in `scratchDirectory`, deleted
+  afterwards. Progress, history (moved and removed are 0), notifications, log, sleep prevention as for a full
+  backup. Clean: the uploaded files go into the record as they were before the upload (unsure if they changed during
+  the run), the cloud record gets their paths and sizes and the run's start as its date; `lastFullSync` stays.
+  Not clean: the files it tried are marked unsure. Nothing changed (and a full check within the interval):
+  status `.done`, a history entry "Nothing new to back up" with a one-line log, no rclone, no notification.
+  Anything else: the full backup; a full backup that ends cleanly writes a fresh record with `lastFullSync` = now.
+  The run's log starts with "Quick backup: N files" or "Full check: <reason>".
+- `assertSafe` allows `copy` only in exactly that shape: a folder on this Mac as source, one `--files-from-raw` list
+  strictly inside `filesFromDirectory`, `--no-traverse`, one `--backup-dir` inside the removed-items folder, a
+  destination outside it, and only `--transfers`, `--checkers`, `--stats`, `--log-level`, `--use-json-log` besides.
+  No filters, no deletions, no `--flag=value` spellings, nothing else.
+- Full syncs are unchanged (v0.4 `modtime,leaf` once there is a cloud record; no `--fast-list`, no delta on sync).
+
+## UI additions (Module D)
+
+- A quick preview's title is "Since the last backup (<relativeDay(since)>)", with the usual groups (moved shows the
+  new path and "from <old path>"), a note when moves or removals make the next backup a full check, and a quiet line
+  "Compares this disk with the last backup. Changes made in the cloud are checked by a full check, at least
+  weekly — last full check <relativeDay(lastFullSync)>." with a "Check everything" link (`previewThoroughly`).
+- "Check everything" is also in each backup's right-click / "…" menu. The primary button stays "Back up now".

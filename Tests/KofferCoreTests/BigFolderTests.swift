@@ -139,6 +139,14 @@ final class BigFolderTests: XCTestCase {
         await engine.currentTask?.value
     }
 
+    /// v0.5 "Check everything": always the cloud check and rclone's dry run (after a clean backup,
+    /// "What will change?" is quick and runs no dry run).
+    @MainActor
+    private func runThoroughPreview(_ engine: SyncEngine) async {
+        engine.previewThoroughly(jobID: "archive")
+        await engine.currentTask?.value
+    }
+
     // MARK: - Live, logged previews and Stop
 
     @MainActor
@@ -253,28 +261,39 @@ final class BigFolderTests: XCTestCase {
         XCTAssertEqual(engine.status, .done)
         XCTAssertEqual(engine.dryRunCount, 1)
 
+        // A new file and a removed one: the removal needs the full backup (v0.5: no quick backup), which can
+        // then use the thorough preview instead of its own dry run.
         try write("B/new.txt", "brand new")
+        try fm.removeItem(at: src.appendingPathComponent("A/photos/img_5.jpg"))
         clock.now = clock.now.addingTimeInterval(30)
-        await runPreview(engine)
+        await runThoroughPreview(engine)
+        XCTAssertEqual(engine.preview?.isQuick, false)
         XCTAssertEqual(engine.preview?.count(.new), 1)
+        XCTAssertEqual(engine.preview?.count(.removed), 1)
         XCTAssertEqual(engine.dryRunCount, 2)
 
         clock.now = clock.now.addingTimeInterval(9 * 60)
         await runSync(engine)
         XCTAssertEqual(engine.status, .done)
+        XCTAssertEqual(engine.lastRunKind["archive"], .full)
         XCTAssertEqual(engine.dryRunCount, 2, "no second dry run")
         XCTAssertEqual(engine.history.first?.uploaded, 1)
+        XCTAssertEqual(engine.history.first?.removed, 1)
         XCTAssertEqual(engine.progress.filesTotal, 1, "totals came from the preview")
         XCTAssertEqual(try String(contentsOf: dst.appendingPathComponent("B/new.txt"), encoding: .utf8), "brand new")
         let logPath: String = try XCTUnwrap(engine.history.first?.logPath)
         let logText = try String(contentsOfFile: logPath, encoding: .utf8)
         XCTAssertTrue(logText.contains("What will change?"), "the backup's log says the preview was used")
+        XCTAssertTrue(logText.contains("Full check: "), "and why it was a full backup")
 
-        // Used once: the next backup looks for itself.
+        // Used once: the next full backup looks for itself.
         clock.now = clock.now.addingTimeInterval(10)
+        try fm.removeItem(at: src.appendingPathComponent("B/note.txt"))
         await runSync(engine)
+        XCTAssertEqual(engine.lastRunKind["archive"], .full)
         XCTAssertEqual(engine.dryRunCount, 3)
         XCTAssertEqual(engine.history.first?.uploaded, 0)
+        XCTAssertEqual(engine.history.first?.removed, 1)
     }
 
     @MainActor
@@ -317,7 +336,7 @@ final class BigFolderTests: XCTestCase {
         if let task = engine.currentTask { await task.value }
         XCTAssertEqual(engine.dryRunCount, 1)
 
-        await runPreview(engine)
+        await runThoroughPreview(engine)
         XCTAssertEqual(engine.dryRunCount, 2)
 
         engine.volumeMounted("MyDisk")   // plugged in again (e.g. after a wake): an automatic run

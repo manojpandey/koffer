@@ -2,13 +2,15 @@ import SwiftUI
 import KofferCore
 
 /// Result of "What will change?": one summary line and an expandable list per kind.
+/// v0.5: a quick result (the disk compared with the last backup) says so, says when the cloud was last checked,
+/// and offers "Check everything" (the full check: cloud listing and an rclone dry run).
 struct PreviewSection: View {
     let preview: PreviewResult
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             HStack(alignment: .firstTextBaseline) {
-                SectionTitle("What will change")
+                SectionTitle(title)
                 Spacer(minLength: Theme.Space.s)
                 Text(Format.relativeDay(preview.date, now: Date()))
                     .font(.system(size: 11))
@@ -24,12 +26,26 @@ struct PreviewSection: View {
             if !preview.cloudDeleted.isEmpty {
                 CloudDeletedGroup(items: preview.cloudDeleted)
             }
+            if preview.isQuick {
+                QuickPreviewNote(preview: preview)
+            }
         }
         .quietCard()
     }
 
+    private var title: String {
+        guard preview.isQuick else { return "What will change" }
+        if let since = preview.since {
+            return "Since the last backup (\(Format.relativeDay(since, now: Date())))"
+        }
+        return "Since the last backup"
+    }
+
     static func summary(_ p: PreviewResult) -> String {
-        if p.isEmpty { return "Nothing to change. It's all backed up already." }
+        if p.isEmpty {
+            if p.isQuick { return "Nothing changed on this disk since the last backup." }
+            return "Nothing to change. It's all backed up already."
+        }
         var parts: [String] = ["\(Format.count(p.count(.new))) new"]
         let replaced: Int = p.count(.replaced)
         if replaced > 0 { parts.append("\(Format.count(replaced)) changed") }
@@ -69,6 +85,54 @@ private struct PreviewGroups: View {
                 if on { _ = model.expandedKinds.insert(key) } else { _ = model.expandedKinds.remove(key) }
             }
         )
+    }
+}
+
+/// v0.5: what a quick result covers, and the way to the full check.
+private struct QuickPreviewNote: View {
+    @EnvironmentObject var model: AppModel
+    let preview: PreviewResult
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            if preview.count(.moved) > 0 || preview.count(.removed) > 0 {
+                Text("Moved and removed files make the next backup a full check.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(explanation)
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                model.engine.previewThoroughly(jobID: preview.jobID)
+            } label: {
+                Text("Check everything")
+                    .font(.system(size: 11, weight: .medium))
+                    .underline()
+                    .foregroundStyle(Color.primary)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canCheck)
+            .help("Lists the cloud copy and compares everything, like a full backup would, without changing anything.")
+        }
+        .padding(.top, Theme.Space.xs)
+    }
+
+    private var explanation: String {
+        var text: String = "Compares this disk with the last backup. Changes made in the cloud are checked by a full check, at least weekly"
+        if let last = preview.lastFullSync {
+            text += " \u{2014} last full check \(Format.relativeDay(last, now: Date()))."
+        } else {
+            text += "."
+        }
+        return text
+    }
+
+    private var canCheck: Bool {
+        guard let job = model.engine.job(id: preview.jobID) else { return false }
+        return model.canRun(job) && !model.engine.status.isBusy
     }
 }
 

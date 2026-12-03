@@ -65,6 +65,22 @@ public enum RcloneCommand {
         return args
     }
 
+    /// v0.5: the quick backup. Uploads exactly the files listed in `filesFrom` (one path per line, relative to
+    /// the source), without listing the cloud folder (`--no-traverse`); a file it overwrites goes to the dated
+    /// removed-items folder like in a sync. Nothing is ever deleted: `copy` has no deletions.
+    /// `--files-from-raw`, not `--files-from`: the latter drops lines starting with "#" or ";" and trims spaces, so
+    /// "#1 photo.jpg" or " draft.txt" would be skipped silently. No `--exclude`: rclone refuses filters next to a
+    /// file list (Koffer leaves the excluded names out of the list itself). Checked with rclone v1.71.2.
+    public static func copyFiles(job: SyncJob, filesFrom: String, date: Date = Date(), timeZone: TimeZone = .current) -> [String] {
+        return ["copy", job.source, job.destination,
+                filesFromFlag, filesFrom, "--no-traverse",
+                "--backup-dir", backupDir(removedRoot: job.removedRoot, date: date, timeZone: timeZone),
+                "--transfers", "4", "--checkers", "16",
+                "--use-json-log", "--stats", "2s", "--log-level", "INFO"]
+    }
+
+    public static let filesFromFlag: String = "--files-from-raw"
+
     /// `rclone about <remote> --json`
     public static func about(remote: String) -> [String] {
         return ["about", remote, "--json"]

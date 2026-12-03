@@ -79,7 +79,10 @@ final class CloudDeletionIntegrationTests: XCTestCase {
                                     homeDirectory: base.appendingPathComponent("home").path,
                                     volumesDirectory: nil,
                                     manifestDirectory: manifests,
-                                    trashItem: { (url: URL) throws -> Void in try fakeTrash.move(url) })
+                                    trashItem: { (url: URL) throws -> Void in try fakeTrash.move(url) },
+                                    // v0.5: every backup here is a full one (cloud check included), as before v0.5.
+                                    // Quick backups and the cloud are covered in QuickBackupIntegrationTests.
+                                    fullCheckInterval: 0)
         let services = EngineServices(notifier: notifier, power: FakePower(), history: historyStore)
         let engine = SyncEngine(services: services, environment: env)
         XCTAssertEqual(engine.rclonePath, rclone)

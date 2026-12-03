@@ -4,6 +4,19 @@ What changed in Koffer, newest first. Koffer backs a folder on your Mac (or an e
 one way, from the menu bar. Nothing in the cloud is ever hard-deleted: removed or replaced files go to a dated
 `_removed` folder.
 
+## 0.5.0 — Instant changes (3 Dec 2026)
+
+- **"What will change?" answers in seconds after the first clean backup.** Koffer remembers the name, size and date
+  of every file on the disk after each clean backup, and compares the disk with that record: new, changed, moved
+  and removed files, without listing the cloud or reading any file. The panel says what it compared with and when
+  the cloud was last checked.
+- **Quick backups.** "Back up now" with only new or changed files uploads just those, without listing the whole
+  cloud copy. Old versions of changed files still go to the `_removed` folder. Nothing new: it says so and is done.
+- **The full check still runs when it matters:** for moved or removed files, automatic backups, files deleted in
+  the cloud waiting for your decision, and at least once a week. **Check everything** runs it on demand (under
+  "What will change?" and in each backup's "…" menu).
+- The log of every backup says which way it went ("Quick backup: 3 files" or "Full check: …" and why).
+
 ## 0.4.0 — Big folders (27 Nov 2026)
 
 - **"What will change?" shows what it's doing.** Listing files, comparing N of M, matching moved files, the file

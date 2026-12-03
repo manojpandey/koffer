@@ -232,4 +232,76 @@ final class SafetyRulesTests: XCTestCase {
         XCTAssertNil(RcloneLocation.parse(":nope"))
         XCTAssertNil(RcloneLocation.parse(""))
     }
+
+    // MARK: v0.5 quick backups: rclone copy
+
+    func testCopyOnlyInTheQuickBackupShape() {
+        let j = job()
+        let scratch = "/Users/someone/Library/Application Support/Koffer/tmp"
+        let list = scratch + "/quick-a-1234.txt"
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let args: [String] = RcloneCommand.copyFiles(job: j, filesFrom: list, date: date, timeZone: TimeZone(identifier: "UTC")!)
+        XCTAssertEqual(Array(args.prefix(8)), ["copy", "/Volumes/MyDisk/Archive", "onedrive:Archive", "--files-from-raw", list,
+                                              "--no-traverse", "--backup-dir", "onedrive:_Archive_removed/2023-11-14_2213"])
+        XCTAssertFalse(args.contains("--exclude"), "rclone refuses filters next to a list of files")
+        XCTAssertFalse(args.contains("--files-from"), "the raw list keeps names starting with # or a space")
+        XCTAssertEqual(SafetyRules.assertSafe(arguments: args, removedRoot: j.removedRoot, filesFromDirectory: scratch), .ok)
+        XCTAssertEqual(SafetyRules.assertSafe(arguments: args, removedRoot: j.removedRoot, filesFromDirectory: scratch + "/"), .ok)
+
+        // Without Koffer's scratch folder, or with a list somewhere else: refused.
+        assertRefused(SafetyRules.assertSafe(arguments: args, removedRoot: j.removedRoot))
+        assertRefused(SafetyRules.assertSafe(arguments: args, removedRoot: j.removedRoot, filesFromDirectory: "/Users/someone/Desktop"))
+        let elsewhere: [String] = RcloneCommand.copyFiles(job: j, filesFrom: "/tmp/list.txt", date: date)
+        assertRefused(SafetyRules.assertSafe(arguments: elsewhere, removedRoot: j.removedRoot, filesFromDirectory: scratch))
+        let sneaky: [String] = RcloneCommand.copyFiles(job: j, filesFrom: scratch + "/../../list.txt", date: date)
+        assertRefused(SafetyRules.assertSafe(arguments: sneaky, removedRoot: j.removedRoot, filesFromDirectory: scratch))
+        let theFolderItself: [String] = RcloneCommand.copyFiles(job: j, filesFrom: scratch, date: date)
+        assertRefused(SafetyRules.assertSafe(arguments: theFolderItself, removedRoot: j.removedRoot, filesFromDirectory: scratch))
+
+        func without(_ flag: String, valued: Bool) -> [String] {
+            var a: [String] = args
+            guard let i = a.firstIndex(of: flag) else { return a }
+            a.remove(at: i)
+            if valued { a.remove(at: i) }
+            return a
+        }
+        func verdict(_ a: [String]) -> SafetyVerdict {
+            return SafetyRules.assertSafe(arguments: a, removedRoot: j.removedRoot, filesFromDirectory: scratch)
+        }
+        assertRefused(verdict(without("--files-from-raw", valued: true)))
+        assertRefused(verdict(without("--backup-dir", valued: true)))
+        assertRefused(verdict(without("--no-traverse", valued: false)))
+        assertRefused(verdict(args + ["--files-from-raw", scratch + "/other.txt"]))
+        assertRefused(verdict(args + ["--backup-dir", "onedrive:_Archive_removed/x"]))
+
+        // Anything that deletes, filters, or isn't in the shape.
+        for extra in [["--delete-before"], ["--delete-excluded"], ["--delete-after"], ["--max-delete", "5"],
+                      ["--exclude", "*.tmp"], ["--include", "*"], ["--filter", "- x"], ["--files-from", list],
+                      ["--onedrive-delta"], ["--dry-run"], ["--ignore-times"], ["--transfers=4"], ["--copy-links"],
+                      ["--transfers", "lots"], ["--log-level", "SILLY"]] {
+            assertRefused(verdict(args + extra))
+        }
+
+        // Backup dir outside the removed-items folder, a destination inside it, a source that is not on this Mac.
+        var outside: [String] = args
+        outside[7] = "onedrive:Archive/old"
+        assertRefused(verdict(outside))
+        var intoRemoved: [String] = args
+        intoRemoved[2] = "onedrive:_Archive_removed/sub"
+        assertRefused(verdict(intoRemoved))
+        var cloudSource: [String] = args
+        cloudSource[1] = "onedrive:Archive"
+        assertRefused(verdict(cloudSource))
+        var rootSource: [String] = args
+        rootSource[1] = "/"
+        assertRefused(verdict(rootSource))
+        var flagAsSource: [String] = args
+        flagAsSource[1] = "--files-from-raw"
+        assertRefused(verdict(flagAsSource))
+        assertRefused(verdict(["copy", "/Volumes/MyDisk/Archive"]))
+
+        // A sync is still checked as before, whatever folder is passed.
+        let sync: [String] = RcloneCommand.sync(job: j, dryRun: false, date: date)
+        XCTAssertEqual(SafetyRules.assertSafe(arguments: sync, removedRoot: j.removedRoot, filesFromDirectory: scratch), .ok)
+    }
 }

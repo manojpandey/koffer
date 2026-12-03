@@ -49,6 +49,12 @@ public struct EngineEnvironment {
     /// v0.3: moves one local file to the Trash. Production: `FileManager.trashItem`. Koffer only ever calls it on a
     /// file `SafetyRules.localFileInside` has just approved. Tests inject a fake that moves into a scratch folder.
     public var trashItem: (URL) throws -> Void
+    /// v0.5: "Back up now" may upload only what changed on the disk while the last full backup (cloud included)
+    /// is younger than this. Default 7 days. Tests set it to 0 (always the full backup) or move the clock.
+    public var fullCheckInterval: TimeInterval
+    /// v0.5: Koffer's own scratch folder for the quick backup's list of files (`rclone copy --files-from-raw`).
+    /// Defaults to `tmp` next to the settings file (~/Library/Application Support/Koffer/tmp).
+    public var scratchDirectory: URL
 
     public init(configURL: URL, logDirectory: URL, rcloneCandidates: [String] = RcloneLocator.defaultCandidates,
                 mountDelay: TimeInterval = 10, interruptGrace: TimeInterval = 15,
@@ -61,7 +67,9 @@ public struct EngineEnvironment {
                 reconnectTimeout: TimeInterval = 300,
                 remotesCheckInterval: TimeInterval = 60,
                 manifestDirectory: URL? = nil,
-                trashItem: @escaping (URL) throws -> Void = EngineEnvironment.moveToTrash) {
+                trashItem: @escaping (URL) throws -> Void = EngineEnvironment.moveToTrash,
+                fullCheckInterval: TimeInterval = EngineEnvironment.defaultFullCheckInterval,
+                scratchDirectory: URL? = nil) {
         self.configURL = configURL
         self.logDirectory = logDirectory
         self.rcloneCandidates = rcloneCandidates
@@ -80,7 +88,13 @@ public struct EngineEnvironment {
         self.manifestDirectory = manifestDirectory
             ?? configURL.deletingLastPathComponent().appendingPathComponent("manifests", isDirectory: true)
         self.trashItem = trashItem
+        self.fullCheckInterval = fullCheckInterval
+        self.scratchDirectory = scratchDirectory
+            ?? configURL.deletingLastPathComponent().appendingPathComponent("tmp", isDirectory: true)
     }
+
+    /// 7 days.
+    public static let defaultFullCheckInterval: TimeInterval = 7 * 24 * 3600
 
     /// Moves the item to the user's Trash (never deletes it).
     public static func moveToTrash(_ url: URL) throws {
@@ -120,6 +134,10 @@ public final class SyncEngine: ObservableObject {
     public static let lookingMessage = "Looking at what changed"
     /// v0.4: "Back up now" reuses a "What will change?" of the same job that finished less than this long ago.
     public static let previewReuseWindow: TimeInterval = 600
+    /// v0.5: the `.preparing` step while Koffer compares the disk with the last backup (a second or two).
+    public static let quickLookMessage = "Comparing with the last backup"
+    /// v0.5: the history message of a "Back up now" that found nothing new and didn't need rclone.
+    public static let nothingNewMessage = "Nothing new to back up"
 
     @Published public private(set) var status: EngineStatus = .idle
     @Published public private(set) var progress: SyncProgress = SyncProgress()
@@ -170,6 +188,15 @@ public final class SyncEngine: ObservableObject {
     /// Test hooks: dry runs started, and cloud listings (`lsjson -R`) run, since launch.
     internal private(set) var dryRunCount: Int = 0
     internal private(set) var cloudListingCount: Int = 0
+
+    // v0.5: instant changes.
+    /// Job id -> how its last backup went (quick upload, full sync, or nothing new).
+    @Published public private(set) var lastRunKind: [String: RunKind] = [:]
+    /// Test hook: the first argument (verb) of every rclone process the engine started, in order.
+    internal private(set) var rcloneVerbs: [String] = []
+    /// The run in flight is a quick backup (`rclone copy`): it never moves or removes anything, so the live numbers
+    /// show none (rclone counts the old version of an overwritten file going to removed items as a "rename").
+    private var liveCopyOnly: Bool = false
 
     public let environment: EngineEnvironment
     private let services: EngineServices
@@ -292,14 +319,26 @@ public final class SyncEngine: ObservableObject {
         }
     }
 
+    /// "What will change?". v0.5: with a record of the disk from the last clean backup and a full check within
+    /// `environment.fullCheckInterval`, it compares the disk with that record (seconds, no rclone) and publishes a
+    /// quick `preview` (`isQuick`). Otherwise, or if the disk can't be read completely, it is `previewThoroughly`.
     public func previewChanges(jobID: String) {
+        startPreview(jobID: jobID, allowQuick: true)
+    }
+
+    /// v0.5 "Check everything": the cloud check and a full rclone dry run, as "What will change?" did before v0.5.
+    public func previewThoroughly(jobID: String) {
+        startPreview(jobID: jobID, allowQuick: false)
+    }
+
+    private func startPreview(jobID: String, allowQuick: Bool) {
         guard !working, !status.isBusy else { return }
         reloadConfig()
         guard let job = self.job(id: jobID) else { return }
         beginWork(job: job)
         currentTask = Task { [weak self] in
             guard let self = self else { return }
-            await self.performPreview(job: job)
+            await self.performPreview(job: job, allowQuick: allowQuick)
             self.finishWork()
         }
     }
@@ -448,12 +487,48 @@ public final class SyncEngine: ObservableObject {
 
     // MARK: - Sync flow
 
-    /// Returns true when the real sync ran (so the removed size may have changed).
+    /// Returns true when rclone ran a real backup (so the removed size may have changed).
     private func performSync(job: SyncJob, automatic: Bool, skipCloudCheck: Bool) async -> Bool {
         await stopHelper()
         let startedAt: Date = environment.now()
+        // File dates on the disk come from the real clock, whatever `environment.now` says.
+        let wallStart: Date = Date()
 
         guard let rclone = prepare(job: job, notify: true) else { return false }
+
+        // v0.5: a manual backup first compares the disk with the last backup. Only new and changed files and a
+        // recent full check: upload just those (`rclone copy`). Nothing new: done, without rclone.
+        // Anything else (and every automatic run): the full backup below.
+        var fullReason: String = ""
+        if automatic {
+            fullReason = "started automatically"
+        } else if skipCloudCheck {
+            fullReason = "putting files back in \(SyncEngine.cloudDisplayName(job))"
+        } else {
+            status = .preparing(SyncEngine.quickLookMessage)
+            isFirstCheck = false
+            let attempt: QuickAttempt = await quickAttempt(job: job)
+            if stopReason != nil {
+                finishEarly(job: job, outcome: outcome(exit: 0, parser: RcloneLogParser(), job: job), notify: true)
+                return false
+            }
+            switch attempt.decision {
+            case .quick:
+                if let scan = attempt.scan {
+                    lastRunKind[job.id] = .quick
+                    return await performQuickBackup(job: job, rclone: rclone, scan: scan,
+                                                    startedAt: startedAt, wallStart: wallStart)
+                }
+                fullReason = "the quick check didn't finish"
+            case .nothingNew:
+                lastRunKind[job.id] = .nothingNew
+                recordNothingNew(job: job, startedAt: startedAt, scan: attempt.scan)
+                return false
+            case .full(let reason):
+                fullReason = reason
+            }
+        }
+        lastRunKind[job.id] = .full
 
         // 0. Files deleted in the cloud since the last backup: ask before putting them back.
         if !skipCloudCheck {
@@ -466,6 +541,7 @@ public final class SyncEngine: ObservableObject {
         let log: RunLog = openLog(jobID: job.id, stamp: stamp)
         let logHandles: [FileHandle] = log.handle.map { [$0] } ?? []
         defer { log.close() }
+        writeLogNote(log.handle, "Full check: " + fullReason, level: "notice")
 
         // 1. Dry run: learn what will change, and how much to upload. A manual backup right after
         //    "What will change?" uses that preview instead (see `reusablePreview`).
@@ -516,45 +592,15 @@ public final class SyncEngine: ObservableObject {
         let uploadFiles: Int = items.filter { $0.kind == .new || $0.kind == .replaced }.count
 
         // 2. Free space in the cloud.
-        status = .preparing("Checking free space")
-        if uploadBytes > 0, let target = Preflight.aboutTarget(forDestination: job.destination) {
-            let aboutArgs: [String] = RcloneCommand.about(remote: target)
-            let runner = makeRunner(rclone, aboutArgs)
-            currentRunner = runner
-            let about = await runner.capture(timeout: 120)
-            currentRunner = nil
-            if stopReason != nil {
-                finishEarly(job: job, outcome: outcome(exit: about.status, parser: RcloneLogParser(), job: job), notify: true)
-                return false
-            }
-            if about.status == 0 {
-                let free: Int64? = Preflight.parseAboutFree(about.stdout)
-                if case .refused(let reason) = Preflight.checkFreeSpace(freeBytes: free, uploadBytes: uploadBytes) {
-                    finishEarly(job: job, outcome: Outcome(status: .needsAttention(reason), run: .failed, message: reason), notify: true)
-                    return false
-                }
-            } else if RcloneLogParser.looksLikeAuthProblem(about.stderr) {
-                needsReconnect = true
-                let message = ErrorClassifier.reconnectMessage
-                finishEarly(job: job, outcome: Outcome(status: .needsAttention(message), run: .failed, message: message), notify: true)
-                return false
-            }
-            // Any other failure of `about`: skip the check (not every remote reports free space).
-        }
-        if stopReason != nil {
-            finishEarly(job: job, outcome: outcome(exit: 0, parser: RcloneLogParser(), job: job), notify: true)
+        if let stop = await freeSpaceProblem(job: job, rclone: rclone, uploadBytes: uploadBytes) {
+            finishEarly(job: job, outcome: stop, notify: true)
             return false
         }
 
         // The dry run can take a long time: make sure the disk is still there and the folder is not empty
         // right before the real sync (an empty source would move the whole cloud copy to removed items).
-        if let volume = job.requiredVolume, !mountedVolumes.contains(volume) {
-            let message = SyncEngine.unpluggedMessage
-            finishEarly(job: job, outcome: Outcome(status: .paused(message), run: .paused, message: message), notify: true)
-            return false
-        }
-        if case .refused(let reason) = Preflight.checkSource(job.source) {
-            finishEarly(job: job, outcome: Outcome(status: .needsAttention(reason), run: .failed, message: reason), notify: true)
+        if let stop = sourceGoneProblem(job: job) {
+            finishEarly(job: job, outcome: stop, notify: true)
             return false
         }
 
@@ -567,6 +613,38 @@ public final class SyncEngine: ObservableObject {
         }
         // From here on this job's cloud copy changes, so no earlier preview of it describes it any more.
         if lastPreview?.jobID == job.id { lastPreview = nil }
+        let run: RealRun = await runRealBackup(job: job, rclone: rclone, args: realArgs, logHandles: logHandles,
+                                               uploadFiles: uploadFiles, uploadBytes: uploadBytes, copyOnly: false)
+        if run.clean {
+            // A clean run: remember what is in the cloud now, so deletions made there can be noticed next time,
+            // and what is on this disk now, so the next "What will change?" and "Back up now" can be quick.
+            await recordCloudManifest(job: job, rclone: rclone, date: startedAt, logHandle: log.handle)
+            await recordLocalIndex(job: job, wallStart: wallStart, logHandle: log.handle)
+        } else {
+            // A full backup that didn't finish may have changed the cloud copy part of the way: the next backup
+            // is a full one again.
+            localIndexStore.remove(jobID: job.id)
+        }
+        finishRealBackup(job: job, run: run, startedAt: startedAt, log: log)
+        return true
+    }
+
+    /// Result of the real rclone run of a backup (sync or quick copy).
+    private struct RealRun {
+        var exitCode: Int32
+        /// The run's outcome (see `outcome(exit:parser:job:)`).
+        var status: EngineStatus
+        var run: RunOutcome
+        var message: String?
+        /// Exit 0, no errors, not stopped, status `.done`: the condition for updating Koffer's records.
+        var clean: Bool
+    }
+
+    /// Runs the backup's real rclone command with sleep prevention, the "started" notification, live progress
+    /// (totals from what Koffer expects to upload) and the log. The caller records what it needs, then calls
+    /// `finishRealBackup`.
+    private func runRealBackup(job: SyncJob, rclone: String, args: [String], logHandles: [FileHandle],
+                               uploadFiles: Int, uploadBytes: Int64, copyOnly: Bool) async -> RealRun {
         services.power.begin(reason: "Backing up \(job.name)")
         services.notifier.syncStarted(job: job)
         status = .syncing
@@ -577,43 +655,88 @@ public final class SyncEngine: ObservableObject {
         initial.bytesTotal = uploadBytes
         progress = initial
         lastProgressPublish = .distantPast
+        liveCopyOnly = copyOnly
 
         let parser = RcloneLogParser()
         liveParser = parser
-        let exitCode: Int32 = await runRclone(rclone, realArgs, parser: parser, logHandles: logHandles, live: true)
+        let exitCode: Int32 = await runRclone(rclone, args, parser: parser, logHandles: logHandles, live: true)
         publishProgress(from: parser, force: true)
         liveParser = nil
+        liveCopyOnly = false
 
         let result: Outcome = outcome(exit: exitCode, parser: parser, job: job)
-        // A clean run: remember what is in the cloud now, so deletions made there can be noticed next time.
-        if exitCode == 0 && stopReason == nil && parser.progress.errors == 0 && result.status == .done {
-            await recordCloudManifest(job: job, rclone: rclone, date: startedAt, logHandle: log.handle)
-        }
+        let clean: Bool = exitCode == 0 && stopReason == nil && parser.progress.errors == 0 && result.status == .done
+        return RealRun(exitCode: exitCode, status: result.status, run: result.run, message: result.message, clean: clean)
+    }
+
+    /// History, status, the finished/paused/failed notification, the end of sleep prevention, and the log copy.
+    private func finishRealBackup(job: SyncJob, run: RealRun, startedAt: Date, log: RunLog) {
         let p: SyncProgress = progress
         let record = RunRecord(jobID: job.id, jobName: job.name, startedAt: startedAt, endedAt: environment.now(),
-                               outcome: result.run, uploaded: p.uploaded, moved: p.moved, removed: p.removed,
-                               errors: p.errors, bytesTransferred: p.bytesDone, message: result.message,
+                               outcome: run.run, uploaded: p.uploaded, moved: p.moved, removed: p.removed,
+                               errors: p.errors, bytesTransferred: p.bytesDone, message: run.message,
                                logPath: log.url?.path)
         services.history.append(record)
         history = services.history.load()
-        status = result.status
-        switch result.run {
+        status = run.status
+        switch run.run {
         case .completed:
             services.notifier.syncFinished(record: record)
         case .paused:
-            services.notifier.syncPaused(job: job, reason: result.message ?? "Paused")
+            services.notifier.syncPaused(job: job, reason: run.message ?? "Paused")
         case .failed:
-            services.notifier.syncFailed(job: job, reason: result.message ?? "Something went wrong")
+            services.notifier.syncFailed(job: job, reason: run.message ?? "Something went wrong")
         }
         services.power.end()
         log.close()
         copyLogToExtraDirectory(job: job, logURL: log.url)
-        return true
+    }
+
+    /// `rclone about` against the upload: nil when it's fine (or the cloud doesn't say), otherwise how the run ends.
+    private func freeSpaceProblem(job: SyncJob, rclone: String, uploadBytes: Int64) async -> Outcome? {
+        status = .preparing("Checking free space")
+        if uploadBytes > 0, let target = Preflight.aboutTarget(forDestination: job.destination) {
+            let aboutArgs: [String] = RcloneCommand.about(remote: target)
+            let runner = makeRunner(rclone, aboutArgs)
+            currentRunner = runner
+            let about = await runner.capture(timeout: 120)
+            currentRunner = nil
+            if stopReason != nil {
+                return outcome(exit: about.status, parser: RcloneLogParser(), job: job)
+            }
+            if about.status == 0 {
+                let free: Int64? = Preflight.parseAboutFree(about.stdout)
+                if case .refused(let reason) = Preflight.checkFreeSpace(freeBytes: free, uploadBytes: uploadBytes) {
+                    return Outcome(status: .needsAttention(reason), run: .failed, message: reason)
+                }
+            } else if RcloneLogParser.looksLikeAuthProblem(about.stderr) {
+                needsReconnect = true
+                let message = ErrorClassifier.reconnectMessage
+                return Outcome(status: .needsAttention(message), run: .failed, message: message)
+            }
+            // Any other failure of `about`: skip the check (not every remote reports free space).
+        }
+        if stopReason != nil {
+            return outcome(exit: 0, parser: RcloneLogParser(), job: job)
+        }
+        return nil
+    }
+
+    /// Right before the real run: the disk is still plugged in and the folder is not empty. Nil when fine.
+    private func sourceGoneProblem(job: SyncJob) -> Outcome? {
+        if let volume = job.requiredVolume, !mountedVolumes.contains(volume) {
+            let message = SyncEngine.unpluggedMessage
+            return Outcome(status: .paused(message), run: .paused, message: message)
+        }
+        if case .refused(let reason) = Preflight.checkSource(job.source) {
+            return Outcome(status: .needsAttention(reason), run: .failed, message: reason)
+        }
+        return nil
     }
 
     /// "What will change?": the cloud check, then a dry run with live progress and its own log
     /// (`<jobID>_preview_<stamp>.log`). Stopped by the owner: back to `.idle`, nothing published, no history.
-    private func performPreview(job: SyncJob) async {
+    private func performPreview(job: SyncJob, allowQuick: Bool) async {
         await stopHelper()
         guard let rclone = prepare(job: job, notify: false) else {
             if stopReason == .user { status = .idle }
@@ -623,6 +746,10 @@ public final class SyncEngine: ObservableObject {
         // Only the newest preview may stand in for a backup's dry run; a stopped or failed one leaves none.
         lastPreview = nil
         progress = SyncProgress()
+        if allowQuick {
+            let handled: Bool = await performQuickPreview(job: job)
+            if handled { return }
+        }
         status = .preparing(SyncEngine.checkingCloudMessage)
         guard let cloudDeleted = await previewCloudDeletions(job: job, rclone: rclone) else { return }
         status = .previewing
@@ -916,6 +1043,12 @@ public final class SyncEngine: ObservableObject {
         }
         p.filesTotal = max(p.filesTotal, floorFiles)
         p.bytesTotal = max(p.bytesTotal, floorBytes)
+        if liveCopyOnly {
+            // `rclone copy` moves nothing and removes nothing; the old version of an overwritten file going to
+            // removed items shows up in rclone's "renames".
+            p.moved = 0
+            p.removed = 0
+        }
         if p.etaSeconds == nil && p.speed > 0 && p.bytesTotal > p.bytesDone {
             p.etaSeconds = Double(p.bytesTotal - p.bytesDone) / p.speed
         }
@@ -955,6 +1088,7 @@ public final class SyncEngine: ObservableObject {
     private func makeRunner(_ executable: String, _ arguments: [String], logHandles: [FileHandle] = [],
                             onLine: (@MainActor (String) -> Void)? = nil) -> RcloneRunner {
         let runner = RcloneRunner(executablePath: executable, arguments: arguments, logHandles: logHandles, onLine: onLine)
+        rcloneVerbs.append(arguments.first ?? "")
         if let configPath = environment.rcloneConfigPath {
             runner.environmentOverrides["RCLONE_CONFIG"] = configPath
         }
@@ -1395,6 +1529,8 @@ extension SyncEngine {
         cloudDeletions[id] = nil
         cloudDeletionDates[id] = nil
         manifestStore.remove(jobID: id)
+        localIndexStore.remove(jobID: id)
+        lastRunKind[id] = nil
         if preview?.jobID == id { preview = nil }
         if lastPreview?.jobID == id { lastPreview = nil }
         if handedOverListing?.jobID == id { handedOverListing = nil }
@@ -2102,13 +2238,376 @@ extension SyncEngine {
     }
 
     /// One JSON line in the run's log, shaped like rclone's own lines.
-    private func writeLogNote(_ handle: FileHandle?, _ text: String) {
+    private func writeLogNote(_ handle: FileHandle?, _ text: String, level: String = "warning") {
         guard let h = handle else { return }
         let formatter = ISO8601DateFormatter()
-        let object: [String: Any] = ["time": formatter.string(from: environment.now()), "level": "warning",
+        let object: [String: Any] = ["time": formatter.string(from: environment.now()), "level": level,
                                      "msg": text, "source": "koffer"]
         guard var data = try? JSONSerialization.data(withJSONObject: object, options: []) else { return }
         data.append(0x0A)
         do { try h.write(contentsOf: data) } catch { /* a log write failure must not stop the run */ }
+    }
+}
+
+// MARK: - v0.5: instant changes
+
+/// The disk compared with Koffer's record of it, before a manual backup or for "What will change?".
+struct QuickScan {
+    var index: LocalIndex
+    /// The files on the disk now (sorted by path).
+    var current: [LocalIndex.Entry]
+    var changes: QuickChanges
+}
+
+/// How a manual "Back up now" goes, and the comparison it is based on (nil when none was made).
+struct QuickAttempt {
+    var decision: QuickPathDecision
+    var scan: QuickScan?
+}
+
+/// What the walk off the main thread hands back: the files on the disk and what changed.
+struct QuickScanParts {
+    var entries: [LocalIndex.Entry]
+    var items: [ChangeItem]
+}
+
+// In this file so it can use the engine's private state (`config`, `Outcome`, the run plumbing, ...).
+extension SyncEngine {
+    static let noRecordMessage = "Koffer has no record of this folder from an earlier backup yet"
+
+    var localIndexStore: LocalIndexStore {
+        return LocalIndexStore(directory: environment.manifestDirectory)
+    }
+
+    /// Koffer's record of this job's disk from the last clean backup, if it is for the job's current folder and
+    /// destination.
+    func localIndex(for job: SyncJob) -> LocalIndex? {
+        return localIndexStore.load(jobID: job.id, source: job.source, destination: job.destination)
+    }
+
+    /// What changed on this job's disk since the last clean backup: the folder's file sizes and dates (never their
+    /// contents) compared with Koffer's record of it. No rclone, no network, a second or two for tens of thousands
+    /// of files. Changes made in the cloud are not seen here (a full check finds those).
+    /// Fails when there is no record yet (no clean backup with v0.5), or the folder can't be read completely.
+    /// Changes nothing; works while a backup runs.
+    public func quickChanges(jobID: String) async -> Result<QuickChanges, EngineError> {
+        guard let job = self.job(id: jobID) else { return .failure(EngineError("Koffer doesn't know that backup.")) }
+        guard let index = localIndex(for: job) else { return .failure(EngineError(SyncEngine.noRecordMessage)) }
+        let scanned: Result<QuickScan, EngineError> = await quickScan(job: job, index: index)
+        switch scanned {
+        case .success(let scan):
+            return .success(scan.changes)
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
+
+    /// Walks the folder off the main thread and compares it with `index`.
+    func quickScan(job: SyncJob, index: LocalIndex) async -> Result<QuickScan, EngineError> {
+        let source: String = job.source
+        let recorded: [LocalIndex.Entry] = index.files
+        let work: Task<Result<QuickScanParts, EngineError>, Never> = Task.detached(priority: .userInitiated) {
+            () -> Result<QuickScanParts, EngineError> in
+            let walked: Result<LocalSnapshot.WalkResult, EngineError> = LocalSnapshot.walk(source: source)
+            switch walked {
+            case .failure(let error):
+                return .failure(error)
+            case .success(let result):
+                if result.unreadable > 0 {
+                    let what: String = result.unreadable == 1 ? "1 item" : "\(Format.count(result.unreadable)) items"
+                    return .failure(EngineError("\(what) in the folder couldn't be read"))
+                }
+                let items: [ChangeItem] = LocalSnapshot.diff(index: recorded, current: result.entries)
+                return .success(QuickScanParts(entries: result.entries, items: items))
+            }
+        }
+        let parts: Result<QuickScanParts, EngineError> = await work.value
+        switch parts {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let found):
+            let items: [ChangeItem] = found.items
+            let changes = QuickChanges(jobID: job.id, since: index.date, checkedAt: environment.now(), items: items,
+                                       lastFullSync: index.lastFullSync, uploadBytes: LocalSnapshot.uploadBytes(items))
+            return .success(QuickScan(index: index, current: found.entries, changes: changes))
+        }
+    }
+
+    /// True when `date` is less than `interval` before `now` (a date in the future is not: the clock moved).
+    nonisolated static func isRecent(_ date: Date, now: Date, interval: TimeInterval) -> Bool {
+        let age: TimeInterval = now.timeIntervalSince(date)
+        return age >= 0 && age < interval
+    }
+
+    /// How a manual "Back up now" goes. Quick only with a record of the disk, a full check (cloud included) within
+    /// `interval`, no files deleted in the cloud waiting for a decision, a complete comparison, and only new or
+    /// changed files. Nothing changed: nothing to do. Otherwise the full backup, with the reason for its log.
+    nonisolated static func quickPathDecision(hasRecord: Bool, lastFullSync: Date?, now: Date, interval: TimeInterval,
+                                              reportPending: Bool,
+                                              scan: Result<QuickChanges, EngineError>?) -> QuickPathDecision {
+        guard hasRecord, let last = lastFullSync else {
+            return .full("no record of this disk from an earlier backup yet")
+        }
+        if !isRecent(last, now: now, interval: interval) {
+            let days: Int = Int((interval / 86_400).rounded())
+            if days >= 1 {
+                let span: String = days == 1 ? "1 day" : String(days) + " days"
+                return .full("the last full check was more than " + span + " ago")
+            }
+            return .full("a full check is due")
+        }
+        if reportPending {
+            return .full("files deleted in the cloud are waiting for your decision")
+        }
+        guard let result = scan else {
+            return .full("the quick check didn't finish")
+        }
+        let changes: QuickChanges
+        switch result {
+        case .failure(let error):
+            return .full("couldn't compare with the last backup (\(error.message))")
+        case .success(let c):
+            changes = c
+        }
+        if changes.hasMovesOrRemovals {
+            let moved: Int = changes.count(.moved)
+            let removed: Int = changes.count(.removed)
+            return .full("\(Format.count(moved)) moved and \(Format.count(removed)) removed on this disk")
+        }
+        if LocalSnapshot.unlistablePath(changes.items) != nil {
+            return .full("a file name has a line break, so it can't go in a quick list")
+        }
+        if changes.isEmpty { return .nothingNew }
+        return .quick
+    }
+
+    /// The quick check of a manual backup: compares the disk only when that can lead to a quick backup.
+    func quickAttempt(job: SyncJob) async -> QuickAttempt {
+        let now: Date = environment.now()
+        let interval: TimeInterval = environment.fullCheckInterval
+        let pending: Bool = cloudDeletions[job.id] != nil
+        guard let index = localIndex(for: job) else {
+            return QuickAttempt(decision: SyncEngine.quickPathDecision(hasRecord: false, lastFullSync: nil, now: now,
+                                                                       interval: interval, reportPending: pending, scan: nil),
+                                scan: nil)
+        }
+        if pending || !SyncEngine.isRecent(index.lastFullSync, now: now, interval: interval) {
+            return QuickAttempt(decision: SyncEngine.quickPathDecision(hasRecord: true, lastFullSync: index.lastFullSync, now: now,
+                                                                       interval: interval, reportPending: pending, scan: nil),
+                                scan: nil)
+        }
+        let scanned: Result<QuickScan, EngineError> = await quickScan(job: job, index: index)
+        var scan: QuickScan? = nil
+        let changes: Result<QuickChanges, EngineError>
+        switch scanned {
+        case .success(let s):
+            scan = s
+            changes = .success(s.changes)
+        case .failure(let error):
+            changes = .failure(error)
+        }
+        // The cloud-deletion state may have changed while the folder was walked.
+        let decision: QuickPathDecision = SyncEngine.quickPathDecision(hasRecord: true, lastFullSync: index.lastFullSync,
+                                                                       now: environment.now(), interval: interval,
+                                                                       reportPending: cloudDeletions[job.id] != nil,
+                                                                       scan: changes)
+        return QuickAttempt(decision: decision, scan: scan)
+    }
+
+    /// "What will change?" the quick way. True when it handled the preview (published it, or ended it with a
+    /// status); false when the full check has to run (no record, full check due, folder not readable).
+    func performQuickPreview(job: SyncJob) async -> Bool {
+        guard let index = localIndex(for: job) else { return false }
+        guard SyncEngine.isRecent(index.lastFullSync, now: environment.now(), interval: environment.fullCheckInterval) else {
+            return false
+        }
+        status = .preparing(SyncEngine.quickLookMessage)
+        isFirstCheck = false
+        let scanned: Result<QuickScan, EngineError> = await quickScan(job: job, index: index)
+        if stopReason != nil {
+            status = previewEndStatus(exit: 0, parser: RcloneLogParser(), job: job)
+            return true
+        }
+        guard case .success(let scan) = scanned else { return false }
+        let items: [ChangeItem] = scan.changes.items
+        if case .refused(let reason) = SafetyRules.checkItems(items, job: job, config: config) {
+            status = .needsAttention(reason)
+            return true
+        }
+        preview = SyncEngine.quickPreview(scan.changes, cloudDeleted: cloudDeletions[job.id]?.items ?? [])
+        updateJob(job.id) { (j: inout SyncJob) in j.previewApproved = true }
+        status = .idle
+        return true
+    }
+
+    nonisolated static func quickPreview(_ changes: QuickChanges, cloudDeleted: [ChangeItem]) -> PreviewResult {
+        return PreviewResult(jobID: changes.jobID, date: changes.checkedAt, items: changes.items, cloudDeleted: cloudDeleted,
+                             isQuick: true, since: changes.since, lastFullSync: changes.lastFullSync)
+    }
+
+    /// "Back up now" with only new and changed files: one `rclone copy --files-from-raw <list> --no-traverse`.
+    /// Same progress, history, notifications, log and sleep prevention as a full backup. Returns true when rclone ran.
+    func performQuickBackup(job: SyncJob, rclone: String, scan: QuickScan, startedAt: Date, wallStart: Date) async -> Bool {
+        let items: [ChangeItem] = scan.changes.items
+        // A folder below the job that is on the never-sync list or private: refuse before anything is sent.
+        // (A full backup would refuse the same files.)
+        if case .refused(let reason) = SafetyRules.checkItems(items, job: job, config: config) {
+            finishEarly(job: job, outcome: Outcome(status: .needsAttention(reason), run: .failed, message: reason), notify: true)
+            return false
+        }
+        var onDisk: [String: LocalIndex.Entry] = [:]
+        for entry in scan.current { onDisk[entry.path] = entry }
+        var uploads: [LocalIndex.Entry] = []
+        for item in items where item.kind == .new || item.kind == .replaced {
+            if let entry = onDisk[item.path] { uploads.append(entry) }
+        }
+        let uploadBytes: Int64 = scan.changes.uploadBytes
+        preview = SyncEngine.quickPreview(scan.changes, cloudDeleted: [])
+
+        if let stop = await freeSpaceProblem(job: job, rclone: rclone, uploadBytes: uploadBytes) {
+            finishEarly(job: job, outcome: stop, notify: true)
+            return false
+        }
+        if let stop = sourceGoneProblem(job: job) {
+            finishEarly(job: job, outcome: stop, notify: true)
+            return false
+        }
+
+        let listURL: URL
+        switch writeFileList(uploads.map { (e: LocalIndex.Entry) -> String in e.path }, jobID: job.id) {
+        case .success(let url):
+            listURL = url
+        case .failure(let error):
+            finishEarly(job: job, outcome: Outcome(status: .needsAttention(error.message), run: .failed, message: error.message), notify: true)
+            return false
+        }
+        defer { try? FileManager.default.removeItem(at: listURL) }
+
+        let timeZone: TimeZone = environment.timeZone ?? TimeZone.current
+        let args: [String] = RcloneCommand.copyFiles(job: job, filesFrom: listURL.path, date: startedAt, timeZone: timeZone)
+        if case .refused(let reason) = SafetyRules.assertSafe(arguments: args, removedRoot: job.removedRoot,
+                                                              filesFromDirectory: environment.scratchDirectory.path) {
+            finishEarly(job: job, outcome: Outcome(status: .needsAttention(reason), run: .failed, message: reason), notify: true)
+            return false
+        }
+
+        let log: RunLog = openLog(jobID: job.id, stamp: RcloneCommand.stamp(for: startedAt, timeZone: timeZone))
+        let logHandles: [FileHandle] = log.handle.map { [$0] } ?? []
+        defer { log.close() }
+        let files: String = uploads.count == 1 ? "1 file" : "\(Format.count(uploads.count)) files"
+        writeLogNote(log.handle, "Quick backup: \(files). Only what is new or changed on this disk since the last backup is uploaded; moves, removals and changes made in the cloud wait for the next full check.", level: "notice")
+
+        // The cloud copy changes now, so no earlier preview of it describes it any more.
+        if lastPreview?.jobID == job.id { lastPreview = nil }
+        isFirstCheck = false
+        let run: RealRun = await runRealBackup(job: job, rclone: rclone, args: args, logHandles: logHandles,
+                                               uploadFiles: uploads.count, uploadBytes: uploadBytes, copyOnly: true)
+        if run.clean {
+            recordAfterQuickBackup(job: job, scan: scan, uploads: uploads, startedAt: startedAt, wallStart: wallStart,
+                                   logHandle: log.handle)
+        } else {
+            // Some of the files may be in the cloud already, some not: look at all of them again next time.
+            let marked: LocalIndex = LocalSnapshot.afterUnfinishedQuickBackup(scan.index, attempted: uploads)
+            do {
+                try localIndexStore.save(marked, jobID: job.id)
+            } catch {
+                localIndexStore.remove(jobID: job.id)
+            }
+        }
+        finishRealBackup(job: job, run: run, startedAt: startedAt, log: log)
+        return true
+    }
+
+    /// After a clean quick backup: the uploaded files go into the record of the disk (as they were before the
+    /// upload, if they still are; otherwise marked unsure) and into the record of the cloud. `lastFullSync` stays.
+    func recordAfterQuickBackup(job: SyncJob, scan: QuickScan, uploads: [LocalIndex.Entry], startedAt: Date,
+                                wallStart: Date, logHandle: FileHandle?) {
+        let source: String = job.source
+        let updated: LocalIndex = LocalSnapshot.afterQuickBackup(scan.index, uploaded: uploads, date: wallStart) {
+            (path: String) -> LocalIndex.Entry? in
+            return LocalSnapshot.stat(source: source, relativePath: path)
+        }
+        do {
+            try localIndexStore.save(updated, jobID: job.id)
+        } catch {
+            localIndexStore.remove(jobID: job.id)
+            writeLogNote(logHandle, "Koffer couldn't save its record of this disk (\(error.localizedDescription)). The next backup is a full one.")
+        }
+        if let manifest = manifestStore.load(jobID: job.id, destination: job.destination) {
+            let next: CloudManifest = LocalSnapshot.manifestAfterQuickBackup(manifest, uploaded: uploads, date: startedAt)
+            do {
+                try manifestStore.save(next, jobID: job.id)
+            } catch {
+                writeLogNote(logHandle, "Koffer couldn't update its record of the cloud copy (\(error.localizedDescription)). The previous record was kept.")
+            }
+        }
+    }
+
+    /// "Back up now" found nothing new on the disk and the last full check is recent: no rclone. A history entry
+    /// and a one-line log say so; no notification (nothing happened).
+    func recordNothingNew(job: SyncJob, startedAt: Date, scan: QuickScan?) {
+        let timeZone: TimeZone = environment.timeZone ?? TimeZone.current
+        let log: RunLog = openLog(jobID: job.id, stamp: RcloneCommand.stamp(for: startedAt, timeZone: timeZone))
+        writeLogNote(log.handle, "\(SyncEngine.nothingNewMessage): nothing changed on this disk since the last backup, and the last full check is recent. rclone wasn't started.", level: "notice")
+        log.close()
+        if let s = scan {
+            preview = SyncEngine.quickPreview(s.changes, cloudDeleted: [])
+        }
+        progress = SyncProgress()
+        let record = RunRecord(jobID: job.id, jobName: job.name, startedAt: startedAt, endedAt: environment.now(),
+                               outcome: .completed, uploaded: 0, moved: 0, removed: 0, errors: 0, bytesTransferred: 0,
+                               message: SyncEngine.nothingNewMessage, logPath: log.url?.path)
+        services.history.append(record)
+        history = services.history.load()
+        status = .done
+    }
+
+    /// After a full backup that ended cleanly: walks the folder (off the main thread) and saves the record of the
+    /// disk, with `lastFullSync` = now. Files modified after the backup started are kept as "unsure" entries, so
+    /// they count as changed next time. If the folder can't be read completely, there is no record (the next
+    /// backup is a full one) and the log says why.
+    func recordLocalIndex(job: SyncJob, wallStart: Date, logHandle: FileHandle?) async {
+        let source: String = job.source
+        let walked: Result<LocalSnapshot.WalkResult, EngineError> = await Task.detached(priority: .utility) {
+            () -> Result<LocalSnapshot.WalkResult, EngineError> in
+            return LocalSnapshot.walk(source: source, notModifiedAfter: wallStart)
+        }.value
+        switch walked {
+        case .success(let result):
+            if result.unreadable > 0 {
+                localIndexStore.remove(jobID: job.id)
+                writeLogNote(logHandle, "Koffer couldn't read \(Format.count(result.unreadable)) items in the folder after this backup, so the next backup is a full one.")
+                return
+            }
+            let index = LocalIndex(source: job.source, destination: job.destination, date: wallStart,
+                                   lastFullSync: environment.now(), files: result.entries)
+            do {
+                try localIndexStore.save(index, jobID: job.id)
+            } catch {
+                localIndexStore.remove(jobID: job.id)
+                writeLogNote(logHandle, "Koffer couldn't save its record of this disk (\(error.localizedDescription)). The next backup is a full one.")
+            }
+        case .failure(let error):
+            localIndexStore.remove(jobID: job.id)
+            writeLogNote(logHandle, "Koffer couldn't look at the folder after this backup (\(error.message)). The next backup is a full one.")
+        }
+    }
+
+    /// The quick backup's list of files (one relative path per line) in Koffer's scratch folder.
+    func writeFileList(_ paths: [String], jobID: String) -> Result<URL, EngineError> {
+        let fm = FileManager.default
+        let directory: URL = environment.scratchDirectory
+        let bad: Set<Character> = ["/", ":", "\\", "."]
+        let safe: String = String(jobID.map { bad.contains($0) ? "_" : $0 })
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: nil)
+            let url: URL = directory.appendingPathComponent("quick-" + safe + "-" + UUID().uuidString + ".txt", isDirectory: false)
+            var text: String = paths.joined(separator: "\n")
+            text += "\n"
+            try Data(text.utf8).write(to: url, options: [.atomic])
+            return .success(url)
+        } catch {
+            return .failure(EngineError("Koffer couldn't write the list of files to send (\(error.localizedDescription))."))
+        }
     }
 }

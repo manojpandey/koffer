@@ -70,3 +70,27 @@ What a dry run reports while it works (`--dry-run --use-json-log --stats 1s`):
   only works at the drive's root: for a folder it walks the whole drive and drops the rest, so it is a big win when the
   backup is most of the drive and a loss when it is a small part. Koffer uses it only for its own `lsjson -R` and skips
   it when the last record says the backup is less than half of what the drive holds.
+
+## v0.5: quick backups with `rclone copy` (checked with rclone v1.71.2 on local scratch folders)
+
+Command: `rclone copy <src> <dst> --files-from-raw <list> --no-traverse --backup-dir <removed>/<stamp> --transfers 4
+--checkers 16 --use-json-log --stats 2s --log-level INFO`.
+- `copy` honours `--backup-dir`: an overwritten file's old version lands in `<removed>/<stamp>/<same path>`. Log lines:
+  `"Moved (server-side)"` (no "to:") for the old version, then `"Copied (new)"` (not "replaced existing") for the new
+  one. Stats count that move as `renames: 1` / `serverSideMoves: 1` with `deletes: 0` (a `sync` with `--backup-dir`
+  reports an overwrite the same way on the local backend). Koffer shows 0 moved and 0 removed for a quick backup.
+- Only the listed files are looked at and uploaded: an unlisted new file stayed behind; with 300+ extra files in the
+  destination the final stats said `"listed":1` (`--no-traverse` checks each listed file directly instead of listing
+  the destination). A listed file that is already identical is skipped ("There was nothing to transfer", `checks: 1`,
+  nothing moved to the backup dir). New folders in the list are created. A listed file that no longer exists is
+  skipped silently (exit 0).
+- `--files-from` cannot be combined with `--exclude` (or any filter): rclone stops with `CRITICAL: Failed to initialise
+  global options: ... the usage of --files-from overrides all other filters, it should be used alone or with
+  --files-from-raw` (exit 1). Same for `--files-from-raw`. So the quick copy has no `--exclude`; Koffer leaves the
+  excluded names out of the list itself (the same rules as the sync: `.DS_Store` and `._*` by file name at any depth,
+  anything inside `.Spotlight-V100` or `.Trashes` folders at any depth; a folder named `._x` is not excluded, its
+  files are sent; links are skipped with "Can't follow symlink without -L/--copy-links"; hidden files and package
+  contents are sent; all checked with `rclone lsf -R` and the sync's excludes).
+- `--files-from` (not raw) trims spaces and treats lines starting with `#` or `;` as comments: listing `#hash.txt` and
+  ` lead.txt` transferred nothing and still exited 0. `--files-from-raw` sent both. Koffer uses `--files-from-raw`.
+  A file name with a line break can't be listed at all; Koffer does a full backup then.

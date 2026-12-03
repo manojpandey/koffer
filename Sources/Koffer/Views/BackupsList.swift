@@ -123,6 +123,9 @@ struct BackupActions: View {
             .disabled(!model.canRun(job))
         Button("What will change?") { model.select(job); model.engine.previewChanges(jobID: job.id) }
             .disabled(!model.canRun(job))
+        Button("Check everything") { model.select(job); model.engine.previewThoroughly(jobID: job.id) }
+            .disabled(!model.canRun(job))
+            .help("Lists the cloud copy and compares everything, without changing anything.")
         Divider()
         if job.enabled {
             Button("Switch off") { model.engine.setEnabled(false, jobID: job.id) }

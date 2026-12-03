@@ -212,7 +212,9 @@ public enum SafetyRules {
     }
 
     /// Final check on the exact argument list before it goes to rclone.
-    public static func assertSafe(arguments: [String], removedRoot: String) -> SafetyVerdict {
+    /// `filesFromDirectory` (v0.5) is Koffer's own scratch folder: a quick backup's file list must be inside it.
+    /// Without it, `copy` is refused.
+    public static func assertSafe(arguments: [String], removedRoot: String, filesFromDirectory: String? = nil) -> SafetyVerdict {
         guard let verb = arguments.first else { return .refused("Empty rclone command.") }
         let lowered: [String] = arguments.map { $0.lowercased() }
         if lowered.contains("--delete-before") || lowered.contains(where: { $0.hasPrefix("--delete-before=") }) {
@@ -238,6 +240,8 @@ public enum SafetyRules {
             }
             if let problem = renameStrategyProblem(arguments) { return .refused(problem) }
             return .ok
+        case "copy":
+            return assertSafeCopy(arguments, removedRoot: removedRoot, filesFromDirectory: filesFromDirectory)
         case "about", "size", "version", "lsjson", "listremotes":
             // Read-only.
             return .ok
@@ -266,6 +270,77 @@ public enum SafetyRules {
         default:
             return .refused("Koffer does not run 'rclone \(verb)'.")
         }
+    }
+
+    /// v0.5: `rclone copy` only in the exact shape of `RcloneCommand.copyFiles`: a folder on this Mac, the destination,
+    /// one `--files-from-raw` list inside Koffer's scratch folder, `--no-traverse`, one `--backup-dir` inside the
+    /// removed-items folder, and only the transfer and logging options Koffer uses. Anything else is refused
+    /// (other flags, `--flag=value` spellings, filters, deletions, a second list).
+    static func assertSafeCopy(_ arguments: [String], removedRoot: String, filesFromDirectory: String?) -> SafetyVerdict {
+        guard arguments.count >= 3 else { return .refused("Incomplete rclone copy command.") }
+        let sourceRaw: String = arguments[1]
+        let destinationRaw: String = arguments[2]
+        if sourceRaw.hasPrefix("-") || destinationRaw.hasPrefix("-") {
+            return .refused("Koffer only copies from a folder to a destination.")
+        }
+        guard let source = RcloneLocation.parse(sourceRaw), source.isLocal, source.path != "/" else {
+            return .refused("Koffer only copies from a folder on this Mac.")
+        }
+        guard let root = RcloneLocation.parse(removedRoot) else {
+            return .refused("The removed-items folder in the command does not match the job.")
+        }
+        guard let destination = RcloneLocation.parse(destinationRaw) else {
+            return .refused("The destination is not a valid rclone path (remote:folder).")
+        }
+        if destination.isSameOrInside(root) || root.isSameOrInside(destination) {
+            return .refused("The removed-items folder must be separate from the destination, not inside it.")
+        }
+        let valued: Set<String> = [RcloneCommand.filesFromFlag, "--backup-dir", "--transfers", "--checkers", "--stats", "--log-level"]
+        let bare: Set<String> = ["--no-traverse", "--use-json-log"]
+        var lists: [String] = []
+        var backups: [String] = []
+        var noTraverse: Bool = false
+        var i: Int = 3
+        while i < arguments.count {
+            let a: String = arguments[i]
+            if bare.contains(a) {
+                if a == "--no-traverse" { noTraverse = true }
+                i += 1
+                continue
+            }
+            guard valued.contains(a) else {
+                return .refused("Koffer does not pass \(a) to rclone copy.")
+            }
+            guard i + 1 < arguments.count else { return .refused("\(a) needs a value.") }
+            let value: String = arguments[i + 1]
+            switch a {
+            case RcloneCommand.filesFromFlag:
+                lists.append(value)
+            case "--backup-dir":
+                backups.append(value)
+            case "--transfers", "--checkers":
+                guard let n = Int(value), n >= 1, n <= 64 else { return .refused("\(a) needs a small number.") }
+            case "--log-level":
+                let levels: Set<String> = ["DEBUG", "INFO", "NOTICE", "ERROR"]
+                guard levels.contains(value) else { return .refused("Unknown log level \"\(value)\".") }
+            default:
+                break
+            }
+            i += 2
+        }
+        guard noTraverse else { return .refused("A quick backup must not list the whole cloud folder (--no-traverse).") }
+        guard backups.count == 1, let backup = RcloneLocation.parse(backups[0]), backup.isSameOrInside(root) else {
+            return .refused("Refusing to copy without the job's folder for removed items.")
+        }
+        guard lists.count == 1 else { return .refused("A quick backup needs exactly one list of files.") }
+        guard let dirRaw = filesFromDirectory, dirRaw.hasPrefix("/") else {
+            return .refused("Koffer only copies files from a list it wrote itself.")
+        }
+        let list: String = lists[0]
+        if !list.hasPrefix("/") || RcloneLocation.hasDotParts(list) || !isStrictlyInside(list, dirRaw) {
+            return .refused("Koffer only copies files from a list it wrote itself.")
+        }
+        return .ok
     }
 
     /// `--track-renames-strategy` (v0.4) is fine with `--track-renames` and only rclone's own strategies

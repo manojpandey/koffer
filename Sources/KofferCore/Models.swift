@@ -163,8 +163,16 @@ public struct PreviewResult: Equatable {
     /// v0.3: files deleted in the cloud since the last backup that are still on this disk (kind `.removed`).
     /// Unless the owner chooses otherwise, the backup puts them back (they also appear in `items` as new uploads).
     public var cloudDeleted: [ChangeItem]
-    public init(jobID: String, date: Date, items: [ChangeItem], cloudDeleted: [ChangeItem] = []) {
+    /// v0.5: true when this came from comparing the disk with the last backup (no rclone, cloud not checked).
+    public var isQuick: Bool
+    /// v0.5: for a quick result, when the backup it compares with started.
+    public var since: Date?
+    /// v0.5: for a quick result, when the last full backup (cloud included) ended cleanly.
+    public var lastFullSync: Date?
+    public init(jobID: String, date: Date, items: [ChangeItem], cloudDeleted: [ChangeItem] = [],
+                isQuick: Bool = false, since: Date? = nil, lastFullSync: Date? = nil) {
         self.jobID = jobID; self.date = date; self.items = items; self.cloudDeleted = cloudDeleted
+        self.isQuick = isQuick; self.since = since; self.lastFullSync = lastFullSync
     }
     public func items(_ kind: ChangeKind) -> [ChangeItem] { items.filter { $0.kind == kind } }
     public func count(_ kind: ChangeKind) -> Int { items(kind).count }

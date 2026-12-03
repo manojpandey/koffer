@@ -17,6 +17,10 @@ Your disk is the master copy, so normally anything missing in the cloud is uploa
 
 The first check of a big folder can take a while. If the copy in the cloud was uploaded earlier by another app, its files carry other modification dates, so rclone has to read files on your disk to compare them (and to recognise renamed ones), and "What will change?" shows what it is doing: how many files it has listed, how many it has compared, the file it is on and how long it has been going. You can stop it at any time; nothing has changed yet. After the first backup has finished cleanly, the dates match and Koffer recognises renames by name, size and date, so later checks are quick. If you press "Back up now" within ten minutes of "What will change?", Koffer uses that check instead of doing it again.
 
+### Instant changes
+
+After every clean backup Koffer also remembers what was on your disk: each file's name, size and date (never its contents). "What will change?" then compares the disk with that record, which takes a second or two even for tens of thousands of files, and lists what is new, changed, moved or removed since the last backup. "Back up now" with only new or changed files uploads just those, without listing the whole cloud copy first; an overwritten file's old version still goes to the `_removed` folder. Moves, removals, automatic backups, and anything changed in the cloud itself go through the full check, as before, and so does any backup when the last full check is more than a week old. "Check everything" (under "What will change?", or in a backup's "…" menu) runs the full check whenever you want it. If nothing changed, "Back up now" says so without starting rclone.
+
 ## Requirements
 
 - macOS 14 or newer
@@ -54,7 +58,7 @@ If you keep a private job list, save it as `config/config.local.json` (gitignore
 ## Where things live
 
 - Logs: `~/Library/Logs/Koffer`
-- Settings and history: `~/Library/Application Support/Koffer`
+- Settings and history: `~/Library/Application Support/Koffer` (the records of what is in the cloud and on your disk after the last clean backup are in its `manifests` folder)
 
 ## Good to know
 
